@@ -136,6 +136,205 @@ absl::StatusOr<Literal> Compare(const Shape& shape, Comparison comparison,
   return result;
 }
 
+template <typename NativeT>
+bool CompareLiteralElementAt(const Literal& literal, int64_t lhs_idx,
+                             int64_t rhs_idx, Comparison comparison) {
+  return comparison.Compare(literal.GetLinear<NativeT>(lhs_idx),
+                            literal.GetLinear<NativeT>(rhs_idx));
+}
+
+// Flat scalar PRED expression compiled from a `kSort` comparator computation.
+// Evaluates boolean combinations (`kAnd`, `kOr`, `kXor`, `kNot`, `kSelect`,
+// `kConstant`) of scalar `kCompare` leaves over `kParameter` operands without
+// per comparison `Literal` allocations or `HloEvaluator::Evaluate` calls.
+struct CompiledSortComparator {
+  static constexpr int kInlineSteps = 16;
+  using CompareFn = bool (*)(const Literal& literal, int64_t lhs_idx,
+                             int64_t rhs_idx, Comparison comparison);
+
+  enum class Kind {
+    kCompare,
+    kAnd,
+    kOr,
+    kXor,
+    kNot,
+    kSelect,
+    kConstant,
+  };
+
+  struct Step {
+    Kind kind = Kind::kConstant;
+    int64_t operand = 0;
+    bool lhs_is_b = false;
+    bool rhs_is_b = false;
+    CompareFn compare_fn = nullptr;
+    std::optional<Comparison> comparison;
+    int op0 = -1;
+    int op1 = -1;
+    int op2 = -1;
+    bool const_val = false;
+  };
+
+  absl::InlinedVector<Step, kInlineSteps> steps;
+  int root_step = -1;
+
+  bool Evaluate(absl::Span<const Literal> literals_to_sort, int64_t a,
+                int64_t b) const {
+    absl::InlinedVector<bool, kInlineSteps> vals;
+    vals.reserve(steps.size());
+    for (const Step& step : steps) {
+      bool result = false;
+      switch (step.kind) {
+        case Kind::kCompare:
+          result = step.compare_fn(literals_to_sort[step.operand],
+                                   step.lhs_is_b ? b : a, step.rhs_is_b ? b : a,
+                                   *step.comparison);
+          break;
+        case Kind::kAnd:
+          result = vals[step.op0] && vals[step.op1];
+          break;
+        case Kind::kOr:
+          result = vals[step.op0] || vals[step.op1];
+          break;
+        case Kind::kXor:
+          result = vals[step.op0] != vals[step.op1];
+          break;
+        case Kind::kNot:
+          result = !vals[step.op0];
+          break;
+        case Kind::kSelect:
+          result = vals[step.op0] ? vals[step.op1] : vals[step.op2];
+          break;
+        case Kind::kConstant:
+          result = step.const_val;
+          break;
+      }
+      vals.push_back(result);
+    }
+    return vals[root_step];
+  }
+};
+
+std::optional<CompiledSortComparator> TryCompileSortComparator(
+    const HloInstruction* sort,
+    absl::FunctionRef<const Literal&(const HloInstruction*)> get_literal) {
+  const HloComputation* to_apply = sort->to_apply();
+  if (to_apply->num_parameters() != 2 * sort->operand_count()) {
+    return std::nullopt;
+  }
+  for (int64_t p = 0; p < to_apply->num_parameters(); ++p) {
+    const Shape& param_shape = to_apply->parameter_instruction(p)->shape();
+    const Shape& lit_shape = get_literal(sort->operand(p / 2)).shape();
+    if (!ShapeUtil::IsScalar(param_shape) ||
+        param_shape.element_type() != lit_shape.element_type()) {
+      return std::nullopt;
+    }
+  }
+
+  CompiledSortComparator compiled;
+  absl::flat_hash_map<const HloInstruction*, int> step_index;
+  auto lookup = [&](const HloInstruction* instr) -> int {
+    auto it = step_index.find(instr);
+    return it != step_index.end() ? it->second : -1;
+  };
+
+  for (const HloInstruction* instr : to_apply->MakeInstructionPostOrder()) {
+    if (instr->opcode() == HloOpcode::kParameter) {
+      continue;
+    }
+    if (!ShapeUtil::IsScalar(instr->shape()) ||
+        instr->shape().element_type() != PRED) {
+      return std::nullopt;
+    }
+
+    CompiledSortComparator::Step step;
+    switch (instr->opcode()) {
+      case HloOpcode::kCompare: {
+        const HloInstruction* lhs = instr->operand(0);
+        const HloInstruction* rhs = instr->operand(1);
+        if (lhs->opcode() != HloOpcode::kParameter ||
+            rhs->opcode() != HloOpcode::kParameter) {
+          return std::nullopt;
+        }
+        int64_t lhs_param = lhs->parameter_number();
+        int64_t rhs_param = rhs->parameter_number();
+        if (lhs_param / 2 != rhs_param / 2) {
+          return std::nullopt;
+        }
+        PrimitiveType element_type = lhs->shape().element_type();
+        step.compare_fn = primitive_util::PrimitiveTypeSwitch<
+            CompiledSortComparator::CompareFn>(
+            [](auto primitive_type_constant)
+                -> CompiledSortComparator::CompareFn {
+              if constexpr (primitive_util::IsArrayType(
+                                primitive_type_constant) &&
+                            !primitive_util::IsComplexType(
+                                primitive_type_constant)) {
+                return &CompareLiteralElementAt<
+                    primitive_util::NativeTypeOf<primitive_type_constant>>;
+              }
+              return nullptr;
+            },
+            element_type);
+        if (step.compare_fn == nullptr) {
+          return std::nullopt;
+        }
+        step.kind = CompiledSortComparator::Kind::kCompare;
+        step.operand = lhs_param / 2;
+        step.lhs_is_b = (lhs_param % 2) != 0;
+        step.rhs_is_b = (rhs_param % 2) != 0;
+        step.comparison.emplace(instr->comparison_direction(), element_type,
+                                instr->comparison_order());
+        break;
+      }
+      case HloOpcode::kAnd:
+      case HloOpcode::kOr:
+      case HloOpcode::kXor:
+        step.kind = instr->opcode() == HloOpcode::kAnd
+                        ? CompiledSortComparator::Kind::kAnd
+                    : instr->opcode() == HloOpcode::kOr
+                        ? CompiledSortComparator::Kind::kOr
+                        : CompiledSortComparator::Kind::kXor;
+        step.op0 = lookup(instr->operand(0));
+        step.op1 = lookup(instr->operand(1));
+        if (step.op0 < 0 || step.op1 < 0) {
+          return std::nullopt;
+        }
+        break;
+      case HloOpcode::kNot:
+        step.kind = CompiledSortComparator::Kind::kNot;
+        step.op0 = lookup(instr->operand(0));
+        if (step.op0 < 0) {
+          return std::nullopt;
+        }
+        break;
+      case HloOpcode::kSelect:
+        step.kind = CompiledSortComparator::Kind::kSelect;
+        step.op0 = lookup(instr->operand(0));
+        step.op1 = lookup(instr->operand(1));
+        step.op2 = lookup(instr->operand(2));
+        if (step.op0 < 0 || step.op1 < 0 || step.op2 < 0) {
+          return std::nullopt;
+        }
+        break;
+      case HloOpcode::kConstant:
+        step.kind = CompiledSortComparator::Kind::kConstant;
+        step.const_val = instr->literal().Get<bool>({});
+        break;
+      default:
+        return std::nullopt;
+    }
+    step_index.emplace(instr, static_cast<int>(compiled.steps.size()));
+    compiled.steps.push_back(step);
+  }
+
+  compiled.root_step = lookup(to_apply->root_instruction());
+  if (compiled.root_step < 0) {
+    return std::nullopt;
+  }
+  return compiled;
+}
+
 std::optional<bool> GetInstructionStaticValueAsBool(
     const HloInstruction* instruction) {
   HloEvaluator evaluator;
@@ -4413,9 +4612,22 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
       << " accessing increment of size " << increment.size();
   increment[sort_dim] = sort_dim_elements;
 
+  std::optional<CompiledSortComparator> fast_comparator =
+      CanUseCompiledSortComparator()
+          ? TryCompileSortComparator(
+                sort,
+                [this](const HloInstruction* operand) -> const Literal& {
+                  return GetEvaluatedLiteralFor(operand);
+                })
+          : std::nullopt;
+
   auto comparator =
-      [sort](absl::Span<const Literal> literals_to_sort, int64_t a, int64_t b,
-             HloEvaluator* embedded_evaluator) -> absl::StatusOr<bool> {
+      [sort, &fast_comparator](
+          absl::Span<const Literal> literals_to_sort, int64_t a, int64_t b,
+          HloEvaluator* embedded_evaluator) -> absl::StatusOr<bool> {
+    if (fast_comparator.has_value()) {
+      return fast_comparator->Evaluate(literals_to_sort, a, b);
+    }
     absl::InlinedVector<Literal, 8> literals;
     literals.reserve(2 * sort->operand_count());
     for (int64_t i = 0; i < sort->operand_count(); ++i) {
@@ -4501,11 +4713,12 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
                                      : std::numeric_limits<size_t>::max();
   std::function<absl::Status(absl::Span<const Literal>, absl::Span<int64_t>,
                              std::vector<int64_t>*, HloEvaluator*)>
-      mergesort = [&merge, &mergesort, &less_than, this, env, work_per_thread](
-                      absl::Span<const Literal> literals_to_sort,
-                      absl::Span<int64_t> to_sort,
-                      std::vector<int64_t>* scratch,
-                      HloEvaluator* embedded_evaluator) -> absl::Status {
+      mergesort =
+          [&merge, &mergesort, &less_than, &fast_comparator, this, env,
+           work_per_thread](absl::Span<const Literal> literals_to_sort,
+                            absl::Span<int64_t> to_sort,
+                            std::vector<int64_t>* scratch,
+                            HloEvaluator* embedded_evaluator) -> absl::Status {
     // Base case: inputs with 0 or 1 elements are already sorted.
     if (to_sort.size() < 2) {
       return absl::OkStatus();
@@ -4517,7 +4730,7 @@ absl::Status HloEvaluator::HandleSort(const HloInstruction* sort) {
     // Allocate an evaluator if we never got one, we will reuse an
     // allocator so long as we are not moving it between threads.
     std::unique_ptr<HloEvaluator> thread_local_embedded_evaluator;
-    if (embedded_evaluator == nullptr) {
+    if (!fast_comparator.has_value() && embedded_evaluator == nullptr) {
       thread_local_embedded_evaluator = CreateEmbedded(max_loop_iterations_);
       embedded_evaluator = thread_local_embedded_evaluator.get();
     }

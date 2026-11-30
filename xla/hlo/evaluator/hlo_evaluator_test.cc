@@ -7348,6 +7348,244 @@ TEST_F(HloEvaluatorTest, SortC64) {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
 }
 
+TEST_F(HloEvaluatorTest, SortFastPathPartialAndTotalOrderNaN) {
+  constexpr absl::string_view kPartialFastHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  constexpr absl::string_view kPartialSlowHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      c0 = f32[] copy(p0)
+      ROOT lt = pred[] compare(c0, p1), direction=LT
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const Literal keys = LiteralUtil::CreateR1<float>(
+      {3.0f, 1.0f, nan, -2.0f, -0.0f, 0.0f, -nan, 5.0f, -4.0f, 1.0f});
+  const Literal vals =
+      LiteralUtil::CreateR1<int32_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kPartialFastHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal partial_fast,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kPartialSlowHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal partial_slow,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(partial_slow, partial_fast));
+
+  constexpr absl::string_view kTotalOrderHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT lt = pred[] compare(p0, p1), direction=LT, type=TOTALORDER
+    }
+    ENTRY main {
+      k = f32[10] parameter(0)
+      v = s32[10] parameter(1)
+      ROOT s = (f32[10], s32[10]) sort(k, v), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kTotalOrderHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal total_res,
+      HloEvaluator().Evaluate(*m_->entry_computation(), {&keys, &vals}));
+  EXPECT_THAT(total_res.DecomposeTuple()[1].data<int32_t>(),
+              ::testing::ElementsAre(6, 8, 3, 4, 5, 1, 9, 0, 7, 2));
+}
+
+TEST_F(HloEvaluatorTest, SortFastPathSwappedAndBooleanComparators) {
+  constexpr absl::string_view kSwappedHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      ROOT lt = pred[] compare(p1, p0), direction=LT
+    }
+    ENTRY main {
+      k = s32[5] constant({3, 1, 4, 1, 5})
+      ROOT s = s32[5] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kSwappedHlo));
+  ASSERT_OK_AND_ASSIGN(Literal swapped_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  EXPECT_THAT(swapped_res.data<int32_t>(),
+              ::testing::ElementsAre(5, 4, 3, 1, 1));
+
+  constexpr absl::string_view kOrAndTieBreakHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      p4 = s32[] parameter(4)
+      p5 = s32[] parameter(5)
+      gt = pred[] compare(p0, p1), direction=GT
+      eq = pred[] compare(p0, p1), direction=EQ
+      lt2 = pred[] compare(p2, p3), direction=LT
+      tie = pred[] and(eq, lt2)
+      ROOT r = pred[] or(gt, tie)
+    }
+    ENTRY main {
+      k0 = s32[5] constant({2, 5, 2, 5, 2})
+      k1 = s32[5] constant({30, 20, 10, 10, 10})
+      id = s32[5] constant({0, 1, 2, 3, 4})
+      ROOT s = (s32[5], s32[5], s32[5]) sort(k0, k1, id), dimensions={0},
+        to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kOrAndTieBreakHlo));
+  ASSERT_OK_AND_ASSIGN(Literal or_and_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  EXPECT_THAT(or_and_res.DecomposeTuple()[2].data<int32_t>(),
+              ::testing::ElementsAre(3, 1, 2, 4, 0));
+
+  constexpr absl::string_view kSelectNotXorHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ge = pred[] compare(p0, p1), direction=GE
+      lt0 = pred[] not(ge)
+      eq0 = pred[] compare(p0, p1), direction=EQ
+      le1 = pred[] compare(p2, p3), direction=LE
+      t = pred[] constant(true)
+      gt1 = pred[] xor(le1, t)
+      ROOT r = pred[] select(eq0, gt1, lt0)
+    }
+    ENTRY main {
+      k0 = s32[4] constant({2, 1, 2, 1})
+      k1 = s32[4] constant({10, 5, 30, 20})
+      ROOT s = (s32[4], s32[4]) sort(k0, k1), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kSelectNotXorHlo));
+  ASSERT_OK_AND_ASSIGN(Literal sel_res,
+                       HloEvaluator().Evaluate(*m_->entry_computation(), {}));
+  std::vector<Literal> sel_parts = sel_res.DecomposeTuple();
+  EXPECT_THAT(sel_parts[0].data<int32_t>(), ::testing::ElementsAre(1, 1, 2, 2));
+  EXPECT_THAT(sel_parts[1].data<int32_t>(),
+              ::testing::ElementsAre(20, 5, 30, 10));
+}
+
+TEST_F(HloEvaluatorTest, SortFastPathPathSelectionAndFallback) {
+  class CountingHloEvaluator : public HloEvaluator {
+   public:
+    std::unique_ptr<HloEvaluator> CreateEmbedded(
+        int64_t max_loop_iterations) override {
+      ++embedded_calls;
+      return HloEvaluator::CreateEmbedded(max_loop_iterations);
+    }
+    int embedded_calls = 0;
+  };
+
+  constexpr absl::string_view kS4FastHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s4[] parameter(0)
+      p1 = s4[] parameter(1)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = s4[4] constant({3, -2, 7, -8})
+      ROOT s = s4[4] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kS4FastHlo));
+  CountingHloEvaluator fast_eval;
+  ASSERT_OK_AND_ASSIGN(Literal s4_res,
+                       fast_eval.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_EQ(fast_eval.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(
+      LiteralUtil::CreateR1<s4>({s4(-8), s4(-2), s4(3), s4(7)}), s4_res));
+
+  // eval_literal_handler_ forces the slow path so comparator instructions still
+  // notify the callback.
+  CountingHloEvaluator handler_eval;
+  int callback_hits = 0;
+  handler_eval.set_eval_literal_handler(
+      [&](const HloInstruction*, const LiteralSlice&) { ++callback_hits; });
+  ASSERT_OK_AND_ASSIGN(Literal handler_res,
+                       handler_eval.Evaluate(*m_->entry_computation(), {}));
+  EXPECT_GT(handler_eval.embedded_calls, 0);
+  EXPECT_GT(callback_hits, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(s4_res, handler_res));
+
+  // A dead erroring instruction in the comparator must still fall back and fail
+  // just like the general evaluator.
+  constexpr absl::string_view kDeadErrorHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = s32[] parameter(0)
+      p1 = s32[] parameter(1)
+      c0 = c64[] constant((1, 2))
+      c1 = c64[] constant((3, 4))
+      dead_err = pred[] compare(c0, c1), direction=LT
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = s32[2] constant({2, 1})
+      ROOT s = s32[2] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kDeadErrorHlo));
+  CountingHloEvaluator dead_eval;
+  EXPECT_THAT(
+      dead_eval.Evaluate(*m_->entry_computation(), {}).status(),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("Unsupported comparison")));
+  EXPECT_GT(dead_eval.embedded_calls, 0);
+
+  constexpr absl::string_view kComplexOrderedHlo = R"hlo(
+    HloModule m
+    cmp {
+      p0 = c64[] parameter(0)
+      p1 = c64[] parameter(1)
+      ROOT lt = pred[] compare(p0, p1), direction=LT
+    }
+    ENTRY main {
+      k = c64[2] constant({(1, 2), (3, 4)})
+      ROOT s = c64[2] sort(k), dimensions={0}, to_apply=cmp
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kComplexOrderedHlo));
+  CountingHloEvaluator complex_eval;
+  EXPECT_THAT(
+      complex_eval.Evaluate(*m_->entry_computation(), {}).status(),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                             ::testing::HasSubstr("Unsupported comparison")));
+  EXPECT_GT(complex_eval.embedded_calls, 0);
+}
+
 // Ordered comparisons are not defined for complex numbers. The evaluator
 // should return an error instead of crashing (see issue #44936).
 TEST_F(HloEvaluatorTest, OrderedCompareOnComplexReturnsError) {

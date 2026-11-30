@@ -130,6 +130,14 @@ class HloEvaluator : public ConstDfsHloVisitorWithDefault,
   // evaluated.
   virtual void OnEvaluateComputation(const HloComputation& computation) {}
 
+  // Returns true if `HandleSort` may evaluate a compiled scalar comparator
+  // directly without creating an embedded evaluator. Subclasses whose
+  // `Preprocess`/`Postprocess` hooks change comparator values should override
+  // this to return false.
+  virtual bool CanUseCompiledSortComparator() const {
+    return eval_literal_handler_ == nullptr;
+  }
+
   // Evaluates an HLO module and an array of pointers to literals.  Returns the
   // evaluated result as a literal if successful.
   //
