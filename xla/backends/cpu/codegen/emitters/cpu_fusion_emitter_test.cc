@@ -1253,7 +1253,7 @@ TEST_F(CpuFusionEmitterTest, ConcatenateMatchingLayoutEmitsMemcpy) {
     CHECK:          xla.copy_slice {{.*}} count(24)
   )";
   std::string expected_llvm = absl::Substitute(R"(
-    CHECK:      define ptr @wrapped_concat(
+    CHECK:      define noundef ptr @wrapped_concat(
     CHECK-NOT:    call void @llvm.memcpy
     CHECK:        call void @llvm.assume(i1 true) [ "align"(ptr %{{.*}}, i64 $0) ]
     CHECK:      define internal void @wrapped_concat_wrapped(
