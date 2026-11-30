@@ -184,22 +184,22 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
                          HloOpcodeString(hlo_instruction->opcode()));
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_unsigned_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::is_unsigned_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return ElementWiseUnaryOp(
         abs, [](NativeT elem_operand) { return elem_operand; });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_signed_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::is_signed_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return ElementWiseUnaryOp(
         abs, [](NativeT elem_operand) { return std::abs(elem_operand); });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<is_complex_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires is_complex_v<NativeT>
   absl::Status HandleAbs(const HloInstruction* abs) {
     return parent_
         ->ElementWiseUnaryOpImpl<typename NativeT::value_type, NativeT>(
@@ -380,10 +380,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     return UnsupportedTypeError(not_);
   }
 
-  template <
-      typename NativeT,
-      typename std::enable_if_t<std::is_signed_v<NativeT> &&
-                                !std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(std::is_signed_v<NativeT> && !std::is_floating_point_v<NativeT>)
   absl::Status HandleNegate(const HloInstruction* negate) {
     using type = std::make_unsigned_t<NativeT>;
     return ElementWiseUnaryOp(negate, [](ElementwiseT elem_operand) {
@@ -391,9 +389,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     });
   }
 
-  template <typename NativeT, typename std::enable_if_t<
-                                  !std::is_signed_v<NativeT> ||
-                                  std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(!std::is_signed_v<NativeT> || std::is_floating_point_v<NativeT>)
   absl::Status HandleNegate(const HloInstruction* negate) {
     return ElementWiseUnaryOp(
         negate, [](ElementwiseT elem_operand) { return -elem_operand; });
@@ -942,8 +939,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     return UnsupportedTypeError(tan);
   }
 
-  template <typename NativeT, typename std::enable_if_t<
-                                  std::is_floating_point_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires std::is_floating_point_v<NativeT>
   absl::Status HandleReducePrecision(const HloInstruction* reduce_precision) {
     if (primitive_util::HasFloatingPointPrecision(
             reduce_precision->shape().element_type(),
@@ -1041,9 +1038,8 @@ class HloEvaluatorTypedVisitor : public ConstDfsHloVisitorWithDefault {
     });
   }
 
-  template <typename NativeT,
-            typename std::enable_if_t<std::is_integral_v<NativeT> ||
-                                      is_complex_v<NativeT>>* = nullptr>
+  template <typename NativeT>
+    requires(std::is_integral_v<NativeT> || is_complex_v<NativeT>)
   absl::Status HandleReducePrecision(const HloInstruction* reduce_precision) {
     return UnsupportedTypeError(reduce_precision);
   }

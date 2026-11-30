@@ -3011,13 +3011,10 @@ auto CustomCall(HloInstructionType** matched_inst) {
   return Op(matched_inst).WithOpcode(HloOpcode::kCustomCall);
 }
 
-template <
-    typename Arg0, typename... Args,
-    typename std::enable_if<
-        !std::is_convertible<Arg0, absl::string_view>::value &&
-        !std::is_convertible<Arg0, HloInstruction**>::value &&
-        !std::is_convertible<Arg0, const HloInstruction**>::value>::type* =
-        nullptr>
+template <typename Arg0, typename... Args>
+  requires(!std::is_convertible_v<Arg0, absl::string_view> &&
+           !std::is_convertible_v<Arg0, HloInstruction**> &&
+           !std::is_convertible_v<Arg0, const HloInstruction**>)
 auto CustomCall(Arg0&& arg0, Args&&... args) {
   return detail::WithOperands(CustomCall().WithNumOperands(sizeof...(Args) + 1),
                               /*operand_num=*/0, std::forward<Arg0>(arg0),
@@ -3031,9 +3028,8 @@ auto CustomCall(absl::Span<const absl::string_view> custom_call_targets,
       .WithCustomCallTarget(custom_call_targets);
 }
 
-template <typename HloInstructionType, typename Arg0, typename... Args,
-          typename std::enable_if<!std::is_convertible<
-              Arg0, absl::string_view>::value>::type* = nullptr>
+template <typename HloInstructionType, typename Arg0, typename... Args>
+  requires(!std::is_convertible_v<Arg0, absl::string_view>)
 auto CustomCall(HloInstructionType** matched_inst, Arg0&& arg0,
                 Args&&... args) {
   return detail::WithOperands(

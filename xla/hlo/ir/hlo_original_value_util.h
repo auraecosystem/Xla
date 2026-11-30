@@ -49,10 +49,11 @@ struct is_matching_integer_map<
 // means the caller lost track of which value an element holds, which is a bug
 // in the caller rather than a value that should be forgotten.
 template <typename MapType>
-typename std::enable_if<is_matching_integer_map<MapType>::value>::type
-CopyOriginalValue(const std::shared_ptr<OriginalValue>& src_original_value,
-                  const std::shared_ptr<OriginalValue>& dest_original_value,
-                  const MapType& old_to_new_tuple_idx) {
+  requires is_matching_integer_map<MapType>::value
+void CopyOriginalValue(
+    const std::shared_ptr<OriginalValue>& src_original_value,
+    const std::shared_ptr<OriginalValue>& dest_original_value,
+    const MapType& old_to_new_tuple_idx) {
   CHECK_NE(src_original_value, nullptr);
   CHECK_NE(dest_original_value, nullptr);
   for (const auto& [old_idx, new_idx] :
@@ -68,10 +69,10 @@ CopyOriginalValue(const std::shared_ptr<OriginalValue>& src_original_value,
 // Original arrays in the source original value are rearranged in the new
 // original value according to the given mapping of old to new tuple indices.
 template <typename MapType>
-typename std::enable_if<is_matching_integer_map<MapType>::value>::type
-CopyOriginalValue(const HloInstruction* src_instruction,
-                  HloInstruction* dest_instruction,
-                  const MapType& old_to_new_tuple_idx) {
+  requires is_matching_integer_map<MapType>::value
+void CopyOriginalValue(const HloInstruction* src_instruction,
+                       HloInstruction* dest_instruction,
+                       const MapType& old_to_new_tuple_idx) {
   const std::shared_ptr<OriginalValue> old_original_value =
       src_instruction->original_value();
   if (!old_original_value) {
@@ -89,9 +90,10 @@ CopyOriginalValue(const HloInstruction* src_instruction,
 // original value according to the given vector of old to new tuple indices.
 // Elements with negative values in the vector are treated as pruned/unused.
 template <typename IntType>
-std::enable_if_t<std::is_integral_v<IntType>> CopyOriginalValue(
-    const HloInstruction* src_instruction, HloInstruction* dest_instruction,
-    const std::vector<IntType>& old_to_new_tuple_idx) {
+  requires std::is_integral_v<IntType>
+void CopyOriginalValue(const HloInstruction* src_instruction,
+                       HloInstruction* dest_instruction,
+                       const std::vector<IntType>& old_to_new_tuple_idx) {
   absl::flat_hash_map<IntType, IntType> mapping;
   for (size_t old_idx = 0; old_idx < old_to_new_tuple_idx.size(); ++old_idx) {
     if constexpr (std::is_signed_v<IntType>) {

@@ -394,9 +394,8 @@ class Array {
   // eagerly; a parameter pack can take zero or more elements, so we must
   // restrict this to only parameter packs that are all of integral type.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          const T&>::type
-  operator()(Dims... dims) const {
+    requires array_impl::pack_is_integral<Dims...>::value
+  const T& operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     // Check each index is within the bounds of the array.
     int64_t i = 0;
@@ -411,9 +410,8 @@ class Array {
   // Returns the value at the cell specified by the indexes. The number of
   // arguments have to match with the number of dimensions for the array.
   template <typename... Dims>
-  typename std::enable_if<array_impl::pack_is_integral<Dims...>::value,
-                          T&>::type
-  operator()(Dims... dims) {
+    requires array_impl::pack_is_integral<Dims...>::value
+  T& operator()(Dims... dims) {
     return const_cast<T&>(const_cast<const Array*>(this)->operator()(
         std::forward<Dims>(dims)...));
   }
@@ -568,8 +566,8 @@ class Array {
   void TransposeDimensions(std::initializer_list<int> permutation) {
     return TransposeDimensionsImpl<int>(permutation);
   }
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::is_integral_v<IntT>
   void TransposeDimensionsImpl(absl::Span<const IntT> permutation) {
     CHECK_EQ(sizes_.size, permutation.size());
     if (IsIdentityPermutation(permutation)) {
@@ -762,8 +760,8 @@ class Array {
     return false;
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::is_integral_v<IntT>
   void TransposeDimensionsImpl2D(absl::Span<const IntT> permutation,
                                  Array<T>& permuted) {
     DCHECK_EQ(permutation[0], 1);
@@ -783,8 +781,8 @@ class Array {
     }
   }
 
-  template <typename IntT,
-            std::enable_if_t<std::is_integral_v<IntT>>* = nullptr>
+  template <typename IntT>
+    requires std::is_integral_v<IntT>
   void TransposeDimensionsImpl3DOrMore(absl::Span<const IntT> permutation,
                                        Array<T>& permuted) {
     const size_t num_array_elements = num_elements();

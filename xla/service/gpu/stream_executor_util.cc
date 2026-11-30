@@ -419,15 +419,12 @@ absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
 
 // Unimplemented for integers yet.
 template <typename T, typename Generator>
-typename std::enable_if<std::is_integral<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) =
-    delete;
+  requires std::is_integral_v<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) = delete;
 
 template <typename T, typename Generator>
-typename std::enable_if<std::is_floating_point<T>::value,
-                        T>::type static UniformDistribution(T lhs, T rhs,
-                                                            Generator* gen) {
+  requires std::is_floating_point_v<T>
+static T UniformDistribution(T lhs, T rhs, Generator* gen) {
   return std::uniform_real_distribution<T>(lhs, rhs)(*gen);
 }
 

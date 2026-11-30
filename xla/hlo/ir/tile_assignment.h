@@ -26,7 +26,6 @@ limitations under the License.
 #include <optional>
 #include <ostream>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -229,9 +228,8 @@ class TileAssignment {
   }
   // Methods that mirrors those of xla::Array<int64_t>.
   template <typename... Dims>
-  typename std::enable_if_t<array_impl::pack_is_integral<Dims...>::value,
-                            int64_t>
-  operator()(Dims... dims) const {
+    requires array_impl::pack_is_integral<Dims...>::value
+  int64_t operator()(Dims... dims) const {
     DCHECK_EQ(sizeof...(dims), num_dimensions());
     std::array<int64_t, sizeof...(dims)> indexes{
         {static_cast<int64_t>(dims)...}};

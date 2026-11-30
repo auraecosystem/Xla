@@ -213,15 +213,14 @@ absl::Status RunGpuConvForwardActivation(
 
 // StreamExecutor supports various data types via overloading, and the support
 // is maintained on-demand. To avoid calling into non-exist overloads, we have
-// to carefully not call into them by using enable_if.
+// to carefully not call into them by using requires clauses.
 // TODO(timshen): Ideally, to avoid such complication in the runner, we can turn
 // StreamExecutor overloadings to template functions, and for unsupported data
 // types return runtime errors.
 // This is the specialization for double, float, and half types.  All kinds of
 // convolutions are supported here.
-template <typename ElementType, typename BiasType, typename OutputType,
-          typename std::enable_if<
-              !std::is_integral<ElementType>::value>::type* = nullptr>
+template <typename ElementType, typename BiasType, typename OutputType>
+  requires(!std::is_integral_v<ElementType>)
 absl::Status RunGpuConvInternalImpl(const GpuConvParams& params,
                                     se::Stream* stream, RunConvOptions options,
                                     DeviceAddress<ElementType> input_buf,
@@ -247,9 +246,8 @@ absl::Status RunGpuConvInternalImpl(const GpuConvParams& params,
 }
 
 // Specialization for integer types.  Only two forward convolutions are allowed.
-template <typename ElementType, typename BiasType, typename OutputType,
-          typename std::enable_if<std::is_integral<ElementType>::value>::type* =
-              nullptr>
+template <typename ElementType, typename BiasType, typename OutputType>
+  requires std::is_integral_v<ElementType>
 absl::Status RunGpuConvInternalImpl(const GpuConvParams& params,
                                     se::Stream* stream, RunConvOptions options,
                                     DeviceAddress<ElementType> input_buf,

@@ -201,15 +201,15 @@ struct MinProvider {
 };
 
 template <typename NativeT>
-std::enable_if_t<IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires IsReal<NativeT>::value
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   auto view = literal.data<NativeT>();
   return *absl::c_max_element(view);
 }
 
 template <typename NativeT>
-std::enable_if_t<!IsReal<NativeT>::value, NativeT> GetMaxElementImpl(
-    const LiteralBase& literal) {
+  requires(!IsReal<NativeT>::value)
+NativeT GetMaxElementImpl(const LiteralBase& literal) {
   LOG(FATAL) << "Unsupported type.";
 }
 
