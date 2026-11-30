@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -6820,6 +6821,153 @@ ENTRY entry {
   EXPECT_LT(GetIndex(seq, "ag0b_start"), GetIndex(seq, "other_start"));
   EXPECT_LT(GetIndex(seq, "other_start"), GetIndex(seq, "ag0b_done"));
   EXPECT_LT(GetIndex(seq, "ag0b_done"), GetIndex(seq, "other_done"));
+}
+
+int64_t ArrayByteSize(const Shape& shape) {
+  return shape.IsArray() ? ShapeUtil::ByteSizeOfElements(shape) : 0;
+}
+
+class InPlaceAllReduceAliasInfo : public AliasInfo {
+ public:
+  std::optional<bool> MayAlias(const HloInstruction* operand,
+                               const ShapeIndex& operand_index,
+                               const HloInstruction* user,
+                               const ShapeIndex& user_index) const override {
+    if (user->opcode() == HloOpcode::kAllReduce && operand_index.empty() &&
+        user_index.empty() && user->OperandIndices(operand).size() == 1 &&
+        ShapeUtil::Equal(operand->shape(), user->shape())) {
+      return true;
+    }
+    return AliasInfo::MayAlias(operand, operand_index, user, user_index);
+  }
+};
+
+TEST_F(LatencyHidingSchedulerTest,
+       MemoryPressureTrackerDiscountsInPlaceBufferSharing) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule inplace_pressure, is_scheduled=true
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] add(a, b)
+}
+
+sum_pair {
+  p = (f32[1024], f32[1024]) parameter(0)
+  x = f32[1024] get-tuple-element(p), index=0
+  y = f32[1024] get-tuple-element(p), index=1
+  ROOT r = f32[1024] add(x, y)
+}
+
+ENTRY main {
+  p0 = f32[1024] parameter(0)
+  prod = f32[1024] custom-call(p0), custom_call_target="MakeA"
+  ar = f32[1024] all-reduce(prod), replica_groups={{0,1}}, to_apply=sum
+  lhs = f32[1024] custom-call(p0), custom_call_target="MakeB"
+  rhs = f32[1024] custom-call(p0), custom_call_target="MakeC"
+  binary = f32[1024] add(lhs, rhs)
+  kept = f32[1024] custom-call(p0), custom_call_target="MakeD"
+  dying = f32[1024] custom-call(p0), custom_call_target="MakeE"
+  keep_neg = f32[1024] negate(kept)
+  mixed_add = f32[1024] add(kept, dying)
+  pair = (f32[1024], f32[1024]) custom-call(p0), custom_call_target="MakePair"
+  tuple_sum = f32[1024] fusion(pair), kind=kLoop, calls=sum_pair
+  ROOT root = tuple(ar, binary, kept, keep_neg, mixed_add, tuple_sum)
+}
+)hlo";
+  constexpr int64_t kBytes = 1024 * sizeof(float);
+  using Diff = std::pair<int64_t, int64_t>;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module, ParseHloText(kHlo));
+  HloComputation* entry = module->entry_computation();
+  InPlaceAllReduceAliasInfo alias_info;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
+                       HloAliasAnalysis::Run(module.get(), &alias_info));
+  auto diff = [&](const MemoryPressureTracker& cur, absl::string_view name) {
+    return cur.MemoryPressureDifference(FindInstruction(module.get(), name));
+  };
+
+  // Bottom-up: mixed reuse, one-output binary matching, in-place all-reduce,
+  // and no reuse of tuple operand leaves.
+  ModulePressureState state(module.get(), alias_analysis.get(), ArrayByteSize,
+                            /*top_down_scheduling=*/false, &alias_info);
+  MemoryPressureTracker tracker(state.GetOrCreatePressureMetadata(entry));
+  tracker.UpdateBuffers(entry->root_instruction());
+  ASSERT_EQ(tracker.memory_usage(), 6 * kBytes);
+  EXPECT_EQ(diff(tracker, "mixed_add"), Diff(0, 0));
+  tracker.UpdateBuffers(FindInstruction(module.get(), "mixed_add"));
+  EXPECT_EQ(tracker.pressure_state().memory_peak, 6 * kBytes);
+  EXPECT_EQ(diff(tracker, "keep_neg"), Diff(-kBytes, 0));
+  EXPECT_EQ(diff(tracker, "binary"), Diff(kBytes, kBytes));
+  EXPECT_EQ(diff(tracker, "ar"), Diff(0, 0));
+  tracker.UpdateBuffers(FindInstruction(module.get(), "ar"));
+  EXPECT_EQ(tracker.pressure_state().memory_peak, 6 * kBytes);
+  EXPECT_EQ(diff(tracker, "tuple_sum"), Diff(kBytes, 2 * kBytes));
+
+  // Default AliasInfo leaves kAllReduce undiscounted.
+  ModulePressureState default_state(module.get(), alias_analysis.get(),
+                                    ArrayByteSize);
+  MemoryPressureTracker default_tracker(
+      default_state.GetOrCreatePressureMetadata(entry));
+  default_tracker.UpdateBuffers(entry->root_instruction());
+  EXPECT_EQ(diff(default_tracker, "ar"), Diff(0, kBytes));
+
+  // Top-down discounts single-use `prod -> ar`, not multi-use `kept`.
+  ModulePressureState top_down(module.get(), alias_analysis.get(),
+                               ArrayByteSize, /*top_down_scheduling=*/true,
+                               &alias_info);
+  MemoryPressureTracker td_tracker(top_down.GetOrCreatePressureMetadata(entry));
+  td_tracker.UpdateBuffers(FindInstruction(module.get(), "prod"));
+  EXPECT_EQ(diff(td_tracker, "ar"), Diff(0, 0));
+  td_tracker.UpdateBuffers(FindInstruction(module.get(), "kept"));
+  td_tracker.UpdateBuffers(FindInstruction(module.get(), "keep_neg"));
+  EXPECT_EQ(diff(td_tracker, "mixed_add"), Diff(kBytes, kBytes));
+}
+
+TEST_F(LatencyHidingSchedulerTest,
+       InPlaceAllReduceIsNotStarvedByMemoryPeakOverLimit) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule inplace_all_reduce_schedule, is_scheduled=true
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] add(a, b)
+}
+
+ENTRY main {
+  p0 = f32[1024] parameter(0)
+  p1 = f32[16] parameter(1)
+  prod1 = f32[1024] custom-call(p0), custom_call_target="Produce1"
+  ar1 = f32[1024] all-reduce(prod1), channel_id=1, replica_groups={{0,1}}, to_apply=sum
+  mid = f32[500] slice(ar1), slice={[0:500]}
+  small = f32[256] slice(mid), slice={[0:256]}
+  prod2 = f32[1024] custom-call(p0), custom_call_target="Produce2"
+  ar2 = f32[1024] all-reduce(prod2), channel_id=2, replica_groups={{0,1}}, to_apply=sum
+  cp_start = (f32[16], f32[16]) collective-permute-start(p1), source_target_pairs={{0,1},{1,0}}
+  cp_done = f32[16] collective-permute-done(cp_start)
+  ROOT root = tuple(small, ar2, cp_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module, ParseHloText(kHlo));
+  SchedulerConfig config = GetDefaultSchedConfig();
+  // Above live pressure at `root` (5184 B) plus `mid` (2000 B), but below an
+  // inflated double allocation of `ar2` (+4096 B).
+  config.memory_limit = 8000;
+  InPlaceAllReduceAliasInfo alias_info;
+  auto context = std::make_shared<const SchedulingContext>(
+      module.get(), std::make_shared<ApproximateLatencyEstimator>(),
+      std::make_shared<AsyncTracker>(config), &alias_info, ArrayByteSize);
+  auto core = std::make_shared<DefaultSchedulerCore>(context, config);
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       LatencyHidingScheduler(context, core).Run(module.get()));
+  EXPECT_TRUE(changed);
+
+  const std::vector<HloInstruction*>& seq =
+      module->schedule().sequence(module->entry_computation()).instructions();
+  EXPECT_LT(GetIndex(seq, "small"), GetIndex(seq, "prod2"));
+  EXPECT_LT(GetIndex(seq, "prod2"), GetIndex(seq, "ar2"));
+  EXPECT_LT(core->GetMemoryPeak(), config.memory_limit);
 }
 
 }  // namespace
