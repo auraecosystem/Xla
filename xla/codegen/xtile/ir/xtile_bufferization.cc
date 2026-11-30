@@ -13,7 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <optional>
@@ -96,10 +95,9 @@ static llvm::SmallVector<mlir::OpFoldResult> GetClampedTileSize(
       tile_size.emplace_back(builder.getIndexAttr(1));
       continue;
     }
-    // The stride can be 0 for single element tiles.
-    // TODO(willfroom): Fix tile analysis so this never happens.
-    int64_t clamped_stride = std::max<int64_t>(stride, 1);
-    int64_t max_tile_offset = (full_tile_size - 1) * clamped_stride;
+    CHECK_GT(stride, 0)
+        << "Non-unit tile dimension must have a positive stride.";
+    int64_t max_tile_offset = (full_tile_size - 1) * stride;
     std::optional<Interval> offset_range = GetRange(offset);
     if (offset_range.has_value() && offset_range->IsFeasible() &&
         offset_range->lower >= 0 &&
@@ -111,7 +109,7 @@ static llvm::SmallVector<mlir::OpFoldResult> GetClampedTileSize(
         mlir::arith::ConstantIndexOp::create(builder, (buffer_size - 1)),
         &builder);
     auto numerator = arith_builder - offset;
-    auto bound = numerator / clamped_stride + 1;
+    auto bound = numerator / stride + 1;
     tile_size.emplace_back(bound.min(full_tile_size));
   }
 
