@@ -396,11 +396,11 @@ absl::StatusOr<std::unique_ptr<se::Kernel>> CreateKernel(
   return kernel;
 }
 
-absl::Status ExecuteKernelOnStream(
-    se::Kernel& kernel, absl::Span<const se::KernelArg> args,
-    const LaunchDimensions& dims,
-    const std::optional<se::ClusterDim>& cluster_dim, se::Stream* stream,
-    se::Event* launch_completion_event) {
+absl::Status ExecuteKernelOnStream(se::Kernel& kernel,
+                                   absl::Span<const se::KernelArg> args,
+                                   const LaunchDimensions& dims,
+                                   se::Stream* stream,
+                                   se::Event* launch_completion_event) {
   TraceMe trace([] { return TraceMeEncode("ExecuteKernelOnStream", {}); },
                 /*level=*/TraceMeLevel::kVerbose);
 
@@ -417,11 +417,11 @@ absl::Status ExecuteKernelOnStream(
 
   if (launch_completion_event == nullptr) {
     return kernel.Launch(dims.thread_counts_per_block(), dims.block_counts(),
-                         cluster_dim, stream, *kernel_args);
+                         dims.cluster_dims(), stream, *kernel_args);
   }
   return kernel.LaunchWithCompletionEvent(
-      dims.thread_counts_per_block(), dims.block_counts(), cluster_dim, stream,
-      *kernel_args, launch_completion_event);
+      dims.thread_counts_per_block(), dims.block_counts(), dims.cluster_dims(),
+      stream, *kernel_args, launch_completion_event);
 }
 
 // Unimplemented for integers yet.
@@ -585,20 +585,6 @@ absl::StatusOr<CudnnConvKind> CudnnConvKindFromProto(
       break;
   }
   return Internal("Unexpected convolution kind");
-}
-
-absl::StatusOr<se::dnn::NormKind> GetDNNNormKindFromCudnnNormKind(
-    CudnnNormKind kind) {
-  switch (kind) {
-    case CudnnNormKind::kLayerForwardInfer:
-      return se::dnn::LAYER_FWD_INFER;
-    case CudnnNormKind::kLayerForwardTrain:
-      return se::dnn::LAYER_FWD_TRAIN;
-    case CudnnNormKind::kLayerBackward:
-      return se::dnn::LAYER_BWD;
-    default:
-      return Internal("Unexpected norm kind");
-  }
 }
 
 absl::StatusOr<se::dnn::FMHAMaskKind> GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(
