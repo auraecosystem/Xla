@@ -372,6 +372,7 @@ class CpuExecutableLoadState : public PjRtExecutableLoadState {
 
  private:
   friend class CpuPjRtRawLoadedExecutable;
+  friend class CpuExecutableLoadStateTestPeer;
 
   DeviceAssignment::Placement GetOverridePlacement(
       const DeviceAssignment& assignment, GlobalDeviceId loaded_device_id,
