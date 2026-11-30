@@ -269,7 +269,7 @@ ENTRY main {
 }
 
 TEST_F(SoftmaxRewriterTritonTest,
-       CanNotFuseSoftmaxDiamondWithWrongReduceDimension) {
+       CanFuseSoftmaxDiamondWithMajorReduceDimension) {
   const std::string hlo_string = R"(
 HloModule softmax
 max_computation {
@@ -286,7 +286,12 @@ ENTRY main {
 }
 )";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
 }
 
 TEST_F(SoftmaxRewriterTritonTest,
@@ -332,7 +337,8 @@ ENTRY main {
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
-TEST_F(SoftmaxRewriterTritonTest, DoesNotFuseReductionOnNonMinorAxis) {
+TEST_F(SoftmaxRewriterTritonTest,
+       DoesNotFuseReductionOnNonMinorAxisWithWrongBroadcastDimension) {
   const std::string hlo_string = R"(
 max_computation {
   arg_0 = f32[] parameter(0)
@@ -1318,6 +1324,58 @@ ENTRY main {
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(SoftmaxRewriterTritonTest, CanFuseReductionOnNonMinorAxis) {
+  const std::string hlo_string = R"(
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  param_0 = f32[8,16,32]{2,1,0} parameter(0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[8,32]{1,0} reduce(param_0, constant_neg_inf), dimensions={1}, to_apply=max_computation
+  broadcast = f32[8,16,32]{2,1,0} broadcast(reduce), dimensions={0,2}
+  ROOT subtract = f32[8,16,32]{2,1,0} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+TEST_F(SoftmaxRewriterTritonTest,
+       CanFuseReductionOnNonMinorAxisWithBitcastBeforeReduce) {
+  // The reduced dimension is dimension 1 of the reduce operand and dimension 2
+  // of the broadcast.
+  const std::string hlo_string = R"(
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+ENTRY main {
+  param_0 = f32[1,8,16,32]{3,2,1,0} parameter(0)
+  bitcast = f32[8,16,32]{2,1,0} bitcast(param_0)
+  constant_neg_inf = f32[] constant(-inf)
+  reduce = f32[8,32]{1,0} reduce(bitcast, constant_neg_inf), dimensions={1}, to_apply=max_computation
+  broadcast = f32[1,8,16,32]{3,2,1,0} broadcast(reduce), dimensions={1,3}
+  ROOT subtract = f32[1,8,16,32]{3,2,1,0} subtract(param_0, broadcast)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
 }
 
 }  // anonymous namespace

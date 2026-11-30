@@ -64,6 +64,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -504,6 +505,53 @@ absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
   return can_tile;
 }
 
+// Whether `broadcast` expands the result of `reduce` back along the dimension
+// that `reduce` reduces.
+bool BroadcastsAlongReducedDimension(const HloInstruction& broadcast,
+                                     const HloInstruction& reduce) {
+  const Shape& reduce_operand_shape = reduce.operand(0)->shape();
+  const int64_t reduced_dimension = reduce.dimensions(0);
+  if (ShapeUtil::SameDimensions(broadcast.shape(), reduce_operand_shape)) {
+    return !absl::c_linear_search(broadcast.dimensions(), reduced_dimension);
+  }
+
+  // Bitcasts on the way changed the shape, e.g. the reduce operand is
+  // [11,16,1536,512] and the broadcast is [11,1,16,1536,512,1]. The reduced
+  // dimension then has another index in the broadcast, or is split into
+  // several dimensions. Bitcasts do not move data, so it is found by the
+  // number of elements before it and by its size. In the example, 176 elements
+  // come before the dimension of size 1536 in both shapes.
+  //
+  // The loop over the dimensions of the broadcast tracks the number of
+  // elements before each one. Every dimension that the broadcast expands has
+  // to lie inside the reduced dimension, and together they have to cover it.
+  int64_t elements_before_reduced = 1;
+  for (int64_t i = 0; i < reduced_dimension; ++i) {
+    elements_before_reduced *= reduce_operand_shape.dimensions(i);
+  }
+  const int64_t reduced_size =
+      reduce_operand_shape.dimensions(reduced_dimension);
+
+  int64_t elements_before = 1;
+  int64_t expanded_size = 1;
+  for (int64_t i = 0; i < broadcast.shape().dimensions().size(); ++i) {
+    const int64_t size = broadcast.shape().dimensions(i);
+    const bool is_expanded =
+        size != 1 && !absl::c_linear_search(broadcast.dimensions(), i);
+    const bool is_inside_reduced =
+        elements_before >= elements_before_reduced &&
+        elements_before * size <= elements_before_reduced * reduced_size;
+    if (is_expanded) {
+      if (!is_inside_reduced) {
+        return false;
+      }
+      expanded_size *= size;
+    }
+    elements_before *= size;
+  }
+  return expanded_size == reduced_size;
+}
+
 FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
                                    const se::GpuComputeCapability& cc) {
   if (CodegenDecision is_supported = IsTritonSupportedInstruction(reduce, cc);
@@ -511,12 +559,9 @@ FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
     return FusionDecision::Forbid(is_supported.Explain());
   }
 
-  if (reduce.dimensions().size() != 1 ||
-      reduce.dimensions(0) !=
-          reduce.operand(0)->shape().dimensions().size() - 1) {
+  if (reduce.dimensions().size() != 1) {
     return FusionDecision::Forbid(
-        "The reductions in the diamond must reduce 1 dimension and that "
-        "dimension must be the last dimension of the operand.");
+        "The reductions in the diamond must reduce 1 dimension.");
   }
 
   // Ensure that the reduction's identity is either a constant or a supported
@@ -597,8 +642,7 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
 
   producer = reduce->mutable_operand(0);
 
-  if (absl::c_linear_search(broadcast->dimensions(),
-                            broadcast->shape().dimensions().size() - 1)) {
+  if (!BroadcastsAlongReducedDimension(*broadcast, *reduce)) {
     return FusionDecision::Forbid(
         "Broadcast is not along the reduction dimension.");
   }
