@@ -34,6 +34,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -1044,6 +1045,130 @@ class LowerDotGeneral : public mlir::OpRewritePattern<stablehlo::DotGeneralOp> {
   bool warp_specialization_allowed_;
 };
 
+// Emits a series of XOR-reductions to reverse the specified dimensions of the
+// given value.
+//
+// The given value must have a power-of-2 dimension size along each reversed
+// dimension. The output value will have the same type as the input value.
+Value EmitSeriesOfXorReductions(mlir::ImplicitLocOpBuilder& builder,
+                                Value value, ArrayRef<bool> is_reversed) {
+  auto tensor_type = mlir::cast<RankedTensorType>(value.getType());
+  Type int_type = tensor_type.getElementType();
+  ArrayRef<int64_t> shape = tensor_type.getShape();
+
+  // Split each reversed dimension of size 2^k into k dimensions of size 2.
+  SmallVector<int64_t> expanded_shape;
+  SmallVector<int32_t> flip_axes;
+  for (auto [dim, dim_size] : llvm::enumerate(shape)) {
+    if (!is_reversed[dim]) {
+      expanded_shape.push_back(dim_size);
+      continue;
+    }
+    unsigned steps = llvm::Log2_64(dim_size);
+    for (unsigned i = 0; i < steps; ++i) {
+      flip_axes.push_back(static_cast<int32_t>(expanded_shape.size()));
+      expanded_shape.push_back(2);
+    }
+  }
+
+  RankedTensorType expanded_type =
+      RankedTensorType::get(expanded_shape, int_type);
+  if (expanded_type != tensor_type) {
+    value = ttir::ReshapeOp::create(builder, expanded_type, value);
+  }
+
+  // Swap [a, b] -> [b, a] along each binary axis via y = y ^ xor_reduce(y).
+  Location loc = builder.getLoc();
+  for (int32_t axis : flip_axes) {
+    SmallVector<int64_t> reduced_shape(expanded_shape);
+    reduced_shape.erase(reduced_shape.begin() + axis);
+    Type reduced_type = reduced_shape.empty()
+                            ? int_type
+                            : RankedTensorType::get(reduced_shape, int_type);
+    auto reduce_op = ttir::ReduceOp::create(builder, reduced_type, value, axis);
+    {
+      mlir::OpBuilder::InsertionGuard guard(builder);
+      mlir::Block* block = builder.createBlock(
+          &reduce_op.getCombineOp(), reduce_op.getCombineOp().begin(),
+          {int_type, int_type}, {loc, loc});
+      Value combined = arith::XOrIOp::create(builder, block->getArgument(0),
+                                             block->getArgument(1));
+      ttir::ReduceReturnOp::create(builder, combined);
+    }
+    Value reduced = reduce_op.getResult().front();
+    Value broadcasted;
+    if (reduced_shape.empty()) {
+      broadcasted = ttir::SplatOp::create(builder, expanded_type, reduced);
+    } else {
+      Value expanded = ttir::ExpandDimsOp::create(builder, reduced, axis);
+      broadcasted = ttir::BroadcastOp::create(builder, expanded_type, expanded);
+    }
+    value = arith::XOrIOp::create(builder, value, broadcasted);
+  }
+
+  if (expanded_type != tensor_type) {
+    value = ttir::ReshapeOp::create(builder, tensor_type, value);
+  }
+  return value;
+}
+
+class LowerReverse : public mlir::OpRewritePattern<stablehlo::ReverseOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::ReverseOp op, mlir::PatternRewriter& rewriter) const override {
+    Location loc = op.getLoc();
+    mlir::ImplicitLocOpBuilder builder(loc, rewriter);
+    Value operand = op.getOperand();
+    RankedTensorType tensor_type = op.getType();
+
+    Type elem_type = tensor_type.getElementType();
+    if (elem_type.isUnsignedInteger()) {
+      return rewriter.notifyMatchFailure(
+          op, "unsigned integer types are not supported");
+    }
+    ArrayRef<int64_t> shape = tensor_type.getShape();
+    SmallVector<bool> is_reversed(shape.size(), false);
+    for (int64_t dim : op.getDimensions()) {
+      if (shape[dim] < 2 || !llvm::isPowerOf2_64(shape[dim])) {
+        return rewriter.notifyMatchFailure(
+            op, "reverse dimension size must be a power of 2 greater than 1");
+      }
+      is_reversed[dim] = true;
+    }
+
+    unsigned bitwidth = elem_type.getIntOrFloatBitWidth();
+    if (bitwidth != 1 && bitwidth != 8 && bitwidth != 16 && bitwidth != 32 &&
+        bitwidth != 64) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported element bitwidth for reverse");
+    }
+
+    // Use a signless integer type of width >= 8 so XOR-reductions are bit-exact
+    // (preserving NaNs, -0.0, infinities) and avoid i1 shuffle issues.
+    Type int_type = rewriter.getIntegerType(bitwidth == 1 ? 8 : bitwidth);
+    RankedTensorType int_tensor_type = tensor_type.clone(int_type);
+    Value value = operand;
+    if (bitwidth == 1) {
+      value = arith::ExtUIOp::create(builder, int_tensor_type, value);
+    } else if (elem_type != int_type) {
+      value = ttir::BitcastOp::create(builder, int_tensor_type, value);
+    }
+
+    // Emit series of XOR-reductions to reverse the specified dimensions.
+    value = EmitSeriesOfXorReductions(builder, value, is_reversed);
+    if (bitwidth == 1) {
+      value = arith::TruncIOp::create(builder, tensor_type, value);
+    } else if (elem_type != int_type) {
+      value = ttir::BitcastOp::create(builder, tensor_type, value);
+    }
+    rewriter.replaceOp(op, value);
+    return mlir::success();
+  }
+};
+
 class LowerAllGather : public mlir::OpRewritePattern<stablehlo::AllGatherOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -1105,8 +1230,9 @@ class StableHLOLowerToTritonPass
     {
       mlir::RewritePatternSet patterns(mlir_context);
       patterns.add<LowerTranspose, LowerIotaToMakeRange, LowerBroadcastInDim,
-                   LowerReduce, LowerReshape, LowerAllGather, LowerAllToAll,
-                   LowerAllReduce, LowerReduceScatter>(mlir_context);
+                   LowerReduce, LowerReshape, LowerReverse, LowerAllGather,
+                   LowerAllToAll, LowerAllReduce, LowerReduceScatter>(
+          mlir_context);
       patterns.add<CanonicalizeDotGeneral>(mlir_context);
       patterns.add<LowerDotGeneral>(mlir_context, warp_specialization_allowed_);
       if (mlir::failed(mlir::applyPatternsGreedily(getOperation(),
