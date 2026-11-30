@@ -362,15 +362,6 @@ cc_library(
 )
 
 cc_library(
-    name = "ir_emitter_context",
-    hdrs = ["ir_emitter_context.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = [
-        "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
-    ],
-)
-
-cc_library(
     name = "thunk_emitter",
     hdrs = ["thunk_emitter.h"],
     tags = ["gpu"] + if_google(["avoid_dep"]),
@@ -1090,7 +1081,7 @@ xla_test(
         ":gpu_executable_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/core/autotuner:in_memory_store",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
         "//xla/service:compiled_module",
@@ -1501,7 +1492,7 @@ xla_test(
         "//xla:literal",
         "//xla:xla_proto_cc",
         "//xla/backends/core/autotuner:backends_proto_cc",
-        "//xla/backends/gpu/autotuner:autotuner_cache",
+        "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
